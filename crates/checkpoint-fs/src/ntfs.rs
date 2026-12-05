@@ -226,6 +226,28 @@ pub fn prefix_contains_any_case(prefix: &str, rel: &str) -> bool {
     })
 }
 
+/// Strip a boundary prefix using the same fold on each normal path component.
+/// The returned suffix retains the candidate's spelling.
+pub fn strip_boundary_prefix_any_case<'a>(
+    prefix: &std::path::Path,
+    candidate: &'a std::path::Path,
+) -> Option<&'a std::path::Path> {
+    use std::path::Component;
+    let mut rest = candidate.components();
+    for want in prefix.components() {
+        let matches = match (want, rest.next()?) {
+            (Component::Normal(a), Component::Normal(b)) => {
+                same_name_any_case(&a.to_string_lossy(), &b.to_string_lossy())
+            }
+            (a, b) => a == b,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(rest.as_path())
+}
+
 /// Could this ONE component be an 8.3 short name that NTFS resolves to some
 /// other, longer name (`GIT~1` for `.git`, `CHECKP~1` for `.checkpoints`)?
 /// The Git CVE-2014-9390 / CVE-2019-1353 class (docs/HAZARDS.md W23).

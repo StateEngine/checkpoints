@@ -25,7 +25,11 @@ checkpoint-fs publication_identity 1
 checkpoint-fs public_contract 5
 checkpoint-fs fresh_tree 7
 checkpoint-fs ancestry 5
-checkpoint-capture lib 30
+# Native exFAT checks in the name suites plan or preview only.
+checkpoint-reconcile macos_restore_names 9
+checkpoint-verbs macos_take_names 3
+checkpoint-verbs restore_floors 8
+checkpoint-capture lib 31
 checkpoint-capture observe_walk 8
 checkpoint-capture state_lane 10
 checkpoint-capture size_report 3

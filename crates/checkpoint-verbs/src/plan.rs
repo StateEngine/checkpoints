@@ -25,6 +25,7 @@ use checkpoint_capture::walk::{lexical_resolve, Boundary as WalkBoundary, WalkEn
 use checkpoint_capture::IgnoreSet;
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
+use checkpoint_fs::apfs::ApfsNamePolicy;
 
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
@@ -49,7 +50,16 @@ use checkpoint_store::Publisher;
 /// INSIDE (a floor that IS the root is dropped — the ECMAScript comparison demands
 /// `resolve(floor.path) !== resolve(root)`).
 pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
+    floors_inside_root_for(root, floors, None)
+}
+
+pub(crate) fn floors_inside_root_for(
+    root: &Path,
+    floors: &[JsonValue],
+    authority: Option<&checkpoint_reconcile::LiveTreeAuthority>,
+) -> Vec<PathBuf> {
     let resolved_root = lexical_resolve(root);
+    let apfs = authority.and_then(|held| held.apfs_boundary_names().map(|policy| (held, policy)));
     floors
         .iter()
         .filter_map(|floor| {
@@ -58,7 +68,21 @@ pub fn floors_inside_root(root: &Path, floors: &[JsonValue]) -> Vec<PathBuf> {
                 return None;
             }
             let resolved = lexical_resolve(Path::new(path));
-            if resolved != resolved_root && resolved.starts_with(&resolved_root) {
+            if let Some((held, policy)) = apfs {
+                // Keep the declaration until its real path can be resolved.
+                // Only discard a declaration of the root itself here.
+                let names_root = [resolved_root.as_path(), held.root_real()]
+                    .iter()
+                    .any(|root| {
+                        policy
+                            .strip_prefix(root, &resolved)
+                            .is_some_and(|rel| rel.as_os_str().is_empty())
+                    });
+                if names_root && held.assert_root_path(&resolved).is_ok() {
+                    return None;
+                }
+                Some(resolved)
+            } else if resolved != resolved_root && resolved.starts_with(&resolved_root) {
                 Some(resolved)
             } else {
                 None
@@ -102,6 +126,22 @@ pub use checkpoint_capture::in_selection;
 /// equal to it case-insensitively, or living directly beneath it. At most 5,
 /// sorted.
 pub fn near_misses(entries_paths: &[String], selector: &str) -> Vec<String> {
+    near_misses_for(entries_paths, selector, None)
+}
+
+pub(crate) fn near_misses_for(
+    entries_paths: &[String],
+    selector: &str,
+    apfs: Option<ApfsNamePolicy>,
+) -> Vec<String> {
+    if let Some(policy) = apfs {
+        return entries_paths
+            .iter()
+            .filter(|path| policy.contains(selector, path))
+            .take(5)
+            .cloned()
+            .collect();
+    }
     // CASE-FOLD BOTH ARMS and keep MANIFEST order, first 5
     // the Windows answer compares lowercased
     // entry paths against the lowercased selector for equality AND the
@@ -278,18 +318,16 @@ pub fn build_restore_plan(
 
     // BOUNDARY NAMESPACE (store alias): execution builds every path
     // from the authority's CANONICAL root (`resolve_for_unlink` joins onto
-    // `root_real`) and compares boundaries with a plain `starts_with`. A
+    // `root_real`). A
     // store or floor named through a symlinked ancestor would compare
     // unequal to where the unlink lands and the boundary would MISS. So the
     // boundary inputs are put in the canonical namespace ONCE, here, before
     // they are observed against, turned into prefixes, or stored in the plan.
     let real_root = authority.root_real().to_path_buf();
-    let store_root_real = store_root_real.map(realize_boundary);
+    let apfs_names = authority.apfs_names();
+    let (store_root_real, floor_paths) =
+        realize_restore_boundaries(&target_path, authority, store_root_real, &floor_paths)?;
     let store_root_real = store_root_real.as_deref();
-    let floor_paths: Vec<PathBuf> = floor_paths
-        .iter()
-        .map(|floor| realize_floor(&target_path, &real_root, floor))
-        .collect();
     let observation = observe_tree_through(
         authority,
         &target_path,
@@ -303,21 +341,13 @@ pub fn build_restore_plan(
     let policy = ReconcilePolicy {
         scope,
         accept_different_root,
-        expect_root_id: None,
-        root_override_captured_for: None,
-        store_prefix: relative_prefix(&real_root, store_root_real),
-        floor_prefixes: relative_prefixes(&real_root, &floor_paths),
-        ..ReconcilePolicy::default()
-    }
-    // The destination's own name rules (a FAT stick or SMB share on Linux
-    // is judged like Windows; HAZARDS W23, W24), asked of the same handle the
-    // executor acts through.
-    .for_destination(authority.name_semantics());
+        ..restore_boundary_policy(authority, store_root_real, &floor_paths)
+    };
     // Below a root that does not fold, a directory still may (`chattr +F`
     // on ext4, f2fs, tmpfs; W24). Asked only for the paths it decides: one
     // that a folded boundary protects and an exact one does not.
     let mut policy = policy;
-    if !policy.fold_boundaries {
+    if policy.apfs_names.is_none() && !policy.fold_boundaries {
         let candidates = manifest
             .entries()
             .iter()
@@ -366,7 +396,9 @@ pub fn build_restore_plan(
                 .as_object()
                 .and_then(|o| o.get("path"))
                 .and_then(JsonValue::as_str)
-                .is_some_and(|path| in_selection(selectors, path)),
+                .is_some_and(|path| {
+                    checkpoint_capture::in_selection_for(selectors, path, apfs_names)
+                }),
             None => true,
         };
         if selected {
@@ -689,7 +721,7 @@ fn observe_tree_through(
 /// The pinned boundary spellings the executor and announcement renderer
 /// already speak (`checkpoint-reconcile::resolve::boundary_for`):
 /// `checkpoint-store`, `state-lane-floor`, or the protected name itself.
-fn boundary_string(boundary: &Boundary) -> String {
+pub(crate) fn boundary_string(boundary: &Boundary) -> String {
     match boundary {
         Boundary::ProtectedName(name) => name.clone(),
         Boundary::CheckpointStore => "checkpoint-store".to_string(),
@@ -730,19 +762,66 @@ fn realize_floor(target_lexical: &Path, real_root: &Path, floor: &Path) -> PathB
     }
 }
 
+mod floors;
+
+pub(crate) fn realize_restore_boundaries(
+    target_lexical: &Path,
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    store: Option<&Path>,
+    floors: &[PathBuf],
+) -> Result<(Option<PathBuf>, Vec<PathBuf>), CheckpointError> {
+    let floors = if let Some(policy) = authority.apfs_boundary_names() {
+        floors::resolve_macos_floors(authority, policy, floors)?
+    } else {
+        floors
+            .iter()
+            .map(|floor| realize_floor(target_lexical, authority.root_real(), floor))
+            .collect()
+    };
+    Ok((store.map(realize_boundary), floors))
+}
+
+pub(crate) fn restore_boundary_policy(
+    authority: &checkpoint_reconcile::LiveTreeAuthority,
+    store: Option<&Path>,
+    floors: &[PathBuf],
+) -> ReconcilePolicy {
+    let mut policy = ReconcilePolicy::default().for_live_destination(authority);
+    let prefix = |candidate| {
+        relative_prefix(
+            authority.root_real(),
+            candidate,
+            authority.apfs_boundary_names(),
+        )
+    };
+    policy.store_prefix = prefix(store);
+    policy.floor_prefixes = floors
+        .iter()
+        .filter_map(|floor| prefix(Some(floor)))
+        .collect();
+    policy
+}
+
 /// Root-relative POSIX prefix of `candidate` inside `root`, lexically;
 /// `None` when it lives outside the planned tree. `Some("")` means the
 /// candidate IS the root (everything beneath protected — the policy's own
 /// reading). Mirrors diff/tree.rs.
-fn relative_prefix(root: &Path, candidate: Option<&Path>) -> Option<String> {
+fn relative_prefix(
+    root: &Path,
+    candidate: Option<&Path>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+) -> Option<String> {
+    if let Some(policy) = apfs {
+        let candidate = candidate?;
+        if policy.strip_prefix(candidate, root).is_some() {
+            return Some(String::new());
+        }
+        return policy
+            .strip_prefix(root, candidate)?
+            .to_str()
+            .map(str::to_string);
+    }
     checkpoint_fs::relative_posix_prefix(root, candidate?)
-}
-
-fn relative_prefixes(root: &Path, candidates: &[PathBuf]) -> Vec<String> {
-    candidates
-        .iter()
-        .filter_map(|candidate| relative_prefix(root, Some(candidate)))
-        .collect()
 }
 
 fn nullable_str(value: Option<&str>) -> JsonValue {

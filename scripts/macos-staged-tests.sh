@@ -49,10 +49,20 @@ while read -r package target count kind; do
             continue
         fi
     else
-        all=$(cargo test --locked -q -p "$package" "${select[@]}" -- --list --format terse 2>/dev/null |
-            grep -c ': test$' || true)
-        ignored=$(cargo test --locked -q -p "$package" "${select[@]}" -- --list --ignored --format terse 2>/dev/null |
-            grep -c ': test$' || true)
+        if ! cargo test --locked -q -p "$package" "${select[@]}" -- --list --format terse >"$out" 2>&1; then
+            tail -n 80 "$out"
+            echo "::error::$where could not list tests"
+            status=1
+            continue
+        fi
+        all=$(grep -c ': test$' "$out" || true)
+        if ! cargo test --locked -q -p "$package" "${select[@]}" -- --list --ignored --format terse >"$out" 2>&1; then
+            tail -n 80 "$out"
+            echo "::error::$where could not list ignored tests"
+            status=1
+            continue
+        fi
+        ignored=$(grep -c ': test$' "$out" || true)
         listed=$((all - ignored))
         if [ "$listed" != "$count" ]; then
             echo "::error::$where lists $listed tests (not counting $ignored ignored), exactly $count wanted"

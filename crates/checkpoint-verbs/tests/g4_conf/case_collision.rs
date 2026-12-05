@@ -54,6 +54,7 @@ fn case_collision_planner_refuses_and_names_the_folded_group() {
     // collision verdict, which fires before per-entry planning.
     let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
     let policy = ReconcilePolicy {
+        apfs_names: None,
         case_insensitive: true,
         ..ReconcilePolicy::default()
     };
@@ -91,6 +92,7 @@ fn case_collision_two_groups_both_named_with_all_four_paths() {
             .unwrap();
     let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
     let policy = ReconcilePolicy {
+        apfs_names: None,
         case_insensitive: true,
         ..ReconcilePolicy::default()
     };
@@ -149,6 +151,7 @@ fn case_collision_control_plans_ok_keeping_both_distinct() {
         TreeManifest::from_payload(&collision_payload(&["Flag.txt", "flag.txt"])).unwrap();
     let observation = checkpoint_reconcile::manifest::TreeObservation::empty();
     let policy = ReconcilePolicy {
+        apfs_names: None,
         case_insensitive: false,
         fold_destination_dirs: false,
         ..ReconcilePolicy::default()
@@ -173,10 +176,9 @@ fn case_collision_control_plans_ok_keeping_both_distinct() {
 /// only in case are TWO DISTINCT FILES, each restored BYTE-CORRECT against
 /// ITS OWN digest, through the real executor and the real CAS reader.
 ///
-/// Not on Windows: there the two names are one file. The planner refuses such
-/// a manifest there (`files/case-collision`, `plan_units`, `g4_conf_windows`),
-/// so a plan that reaches the executor never holds both.
-#[cfg(not(windows))]
+/// The POSIX leg exercises distinct names. Windows folds case, and the
+/// conservative macOS policy also refuses pairs on either APFS image.
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn case_collision_stays_distinct_on_case_sensitive_platforms() {
     use checkpoint_reconcile::announce::ManifestEntry;

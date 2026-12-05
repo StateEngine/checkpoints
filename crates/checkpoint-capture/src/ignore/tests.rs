@@ -139,6 +139,27 @@ fn implicit_prefix_and_descendant_tail_do_not_cross_line_terminators() {
 }
 
 #[test]
+fn apfs_ignores_cover_descendants_with_line_separators() {
+    for pattern in ["/private", "/privat*"] {
+        let exact = IgnoreSet::from_text(pattern);
+        let apfs = exact
+            .clone()
+            .for_apfs(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE);
+        assert!(is_ignored("PRIVATE", &apfs));
+        for separator in ['\u{2028}', '\u{2029}', '\u{0085}', '\n', '\r'] {
+            let suffix = format!("notes{separator}old");
+            assert!(is_ignored(&format!("PRIVATE/{suffix}"), &apfs));
+            assert!(!is_ignored(&format!("PRIMATELY/{suffix}"), &apfs));
+            assert_eq!(
+                is_ignored(&format!("private/{suffix}"), &exact),
+                separator == '\u{0085}',
+                "the exact matcher retains its capture semantics"
+            );
+        }
+    }
+}
+
+#[test]
 fn hostile_star_pattern_cannot_hang_the_matcher() {
     // Former exponential-backtracking bait: many globstars against a
     // long non-match must remain promptly polynomial under the NFA.

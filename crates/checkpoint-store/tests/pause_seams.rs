@@ -335,6 +335,7 @@ fn main() {
                 && !checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::WS_RECYCLE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::RESTORE_PAUSE_POINTS.contains(&name.as_str())
+                && !checkpoint_format::seam::APFS_RESTORE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::FS_BACKEND_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::FRESH_TREE_PAUSE_POINTS.contains(&name.as_str())
                 && !checkpoint_format::seam::WS_VERIFY_PAUSE_POINTS.contains(&name.as_str())

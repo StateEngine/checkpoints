@@ -32,7 +32,7 @@ use checkpoint_store::Publisher;
 
 use crate::history_error::flatten;
 use crate::interrupted::RestoreRun;
-use crate::plan::{build_restore_plan, captured_paths, floors_inside_root};
+use crate::plan::{build_restore_plan, captured_paths, floors_inside_root_for, state_floor_rows};
 use crate::rescue_core::StoreRescue;
 use crate::restore_guard::RestoreGuard;
 
@@ -68,25 +68,6 @@ pub struct RestoreFilesOutcome {
     /// Strays inside the scope that the checkpoint does not hold and a scoped
     /// restore does not delete (empty for a whole-tree restore).
     pub left_alone: Vec<String>,
-}
-
-/// The state-lane floor rows: rows with a non-empty string `path`.
-fn state_lane_floors(state_payload: &JsonValue) -> Vec<JsonValue> {
-    match state_payload {
-        JsonValue::Object(obj) => match obj.get("floors") {
-            Some(JsonValue::Array(rows)) => rows
-                .iter()
-                .filter(|row| {
-                    matches!(row,
-                        JsonValue::Object(o)
-                            if matches!(o.get("path"), Some(JsonValue::Str(p)) if !p.is_empty()))
-                })
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    }
 }
 
 /// Rebuild the typed ignore set from the lane payload's `{source, patterns}`
@@ -174,12 +155,15 @@ pub fn restore_files(
     let files_payload = read_manifest(&blobs, &registry, &record, FILES_LANE).map_err(flatten)?;
     // Only an ABSENT state lane means "no floors"; any other read failure
     // refuses (a corrupt state manifest must not silently drop protections).
-    let floor_paths = match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE)
-        .map_err(flatten)?
-    {
-        Some(state_payload) => floors_inside_root(&target_root, &state_lane_floors(&state_payload)),
-        None => Vec::new(),
-    };
+    let floor_paths =
+        match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE).map_err(flatten)? {
+            Some(state_payload) => floors_inside_root_for(
+                &target_root,
+                &state_floor_rows(&state_payload),
+                Some(&authority),
+            ),
+            None => Vec::new(),
+        };
     let store_real = checkpoint_capture::walk::lexical_resolve(&store_root);
     // `run.empty_source` stands in for the original rescue when the directory
     // held nothing to rescue: the same checkpoint's settings with no entries.

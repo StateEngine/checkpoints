@@ -36,6 +36,12 @@ name = "load_verb"
 name = "take_verb"
 
 [[test]]
+name = "macos_take_names"
+
+[[test]]
+name = "restore_floors"
+
+[[test]]
 name = "public_contract"
 
 [[test]]

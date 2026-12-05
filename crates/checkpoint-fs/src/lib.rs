@@ -30,7 +30,6 @@
 #![deny(unsafe_code)]
 
 pub mod account;
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod apfs;
 pub mod backend;
 pub mod budget;
@@ -56,7 +55,7 @@ pub use path::{
 pub use rooted::{
     ContentExpectation, Existing, ExistingGuard, FileObservation, FreshDir, FreshTree, LockOpen,
     PublishOptions, PublishOutcome, RemovalWitness, RootedDir, StagedPublication, StagedRemoval,
-    StreamOutcome, SymlinkOutcome, MODE_MASK,
+    StreamOutcome, SymlinkOutcome, WriteStagingCheck, WriteStagingPhase, MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes

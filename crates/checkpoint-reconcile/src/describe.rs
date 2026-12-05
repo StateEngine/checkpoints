@@ -14,4 +14,5 @@ pub use intent::{
     RESTORE_INTENT_FILE, VERB_LOAD, VERB_RESTORE_FILES, VERB_TAKE,
 };
 pub use measurement::{measure_content, MeasurementFailure};
+pub(crate) use observation::skipped_write_paths;
 pub use observation::{describe_delete_set, describe_write_set, WriteDescription};

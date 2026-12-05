@@ -1,11 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_history::records::RecordStoreReader;
+use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::Publisher;
 
-use crate::plan::{floors_inside_root, in_selection, near_misses, state_floor_rows};
+use crate::plan::{
+    boundary_string, floors_inside_root_for, near_misses_for, realize_restore_boundaries,
+    restore_boundary_policy, state_floor_rows,
+};
 use crate::rescue_core::witness_source;
+use checkpoint_capture::in_selection_for;
 
 use super::{flatten, refuse};
 
@@ -33,7 +39,16 @@ pub(super) fn normalize_selectors(
     store_root: &Path,
     floor_paths: &[PathBuf],
     fold_names: bool,
+    authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<String>, checkpoint_format::CheckpointError> {
+    let apfs = authority.and_then(LiveTreeAuthority::apfs_names);
+    let boundaries = if let Some(held) = authority.filter(|_| apfs.is_some()) {
+        let (store, floors) =
+            realize_restore_boundaries(target_root, held, Some(store_root), floor_paths)?;
+        Some(restore_boundary_policy(held, store.as_deref(), &floors))
+    } else {
+        None
+    };
     let mut selectors: Vec<String> = Vec::new();
     for raw in paths {
         let text = raw.trim().trim_end_matches(['/', '\\']);
@@ -44,13 +59,27 @@ pub(super) fn normalize_selectors(
         // the base, so it lands wherever it points — outside this take.
         let resolved: PathBuf = if Path::new(text).is_absolute() {
             checkpoint_capture::walk::lexical_resolve(Path::new(text))
+        } else if apfs.is_some() {
+            checkpoint_capture::walk::lexical_resolve(&target_root.join(text))
         } else {
             let joined = format!("{}/{}", target_root.display(), text);
             checkpoint_capture::walk::lexical_resolve(Path::new(&joined))
         };
-        let rel = match resolved.strip_prefix(target_root) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => return Err(refuse(
+        let relative = resolved.strip_prefix(target_root).ok().or_else(|| {
+            let held = authority?;
+            let policy = apfs?;
+            let rel = policy
+                .strip_boundary_prefix(target_root, &resolved)
+                .or_else(|| policy.strip_boundary_prefix(held.root_real(), &resolved))?;
+            // Only the root portion has to exist. Opening the selected file
+            // would reject a valid take that needs to create it.
+            let prefix = resolved.ancestors().nth(rel.components().count())?;
+            held.assert_root_path(prefix).ok()?;
+            Some(rel)
+        });
+        let rel = match relative {
+            Some(rel) => rel.to_string_lossy(),
+            None => return Err(refuse(
                 "take/path-outside-root",
                 format!(
                     "{raw} is not inside {}, so it is not a path this take could write",
@@ -71,8 +100,15 @@ pub(super) fn normalize_selectors(
         };
         // `resolved` rather than the raw text: a boundary is a PLACE, and
         // the same check the plan and the executor make decides here.
-        let boundary =
-            lexical_boundary(store_root, floor_paths, target_root, &resolved, fold_names);
+        let normalized = rel.replace('\\', "/");
+        let boundary = if let Some(boundaries) = &boundaries {
+            boundaries
+                .boundary_for(&normalized)
+                .as_ref()
+                .map(boundary_string)
+        } else {
+            lexical_boundary(store_root, floor_paths, target_root, &resolved, fold_names)
+        };
         if let Some(b) = boundary {
             return Err(refuse(
                 "take/path-in-boundary",
@@ -84,7 +120,6 @@ pub(super) fn normalize_selectors(
                 ]),
             ));
         }
-        let normalized = rel.replace('\\', "/");
         if !selectors.contains(&normalized) {
             selectors.push(normalized);
         }
@@ -170,6 +205,7 @@ pub(super) fn select_entries(
     payload: &JsonValue,
     selectors: &[String],
     lenient: bool,
+    apfs: Option<ApfsNamePolicy>,
 ) -> Result<Selection, checkpoint_format::CheckpointError> {
     let all_paths = payload_entry_paths(payload);
     let mut per_selector: Vec<(String, usize)> = Vec::new();
@@ -178,11 +214,14 @@ pub(super) fn select_entries(
     for selector in selectors {
         let matched: Vec<&String> = all_paths
             .iter()
-            .filter(|p| in_selection(std::slice::from_ref(selector), p))
+            .filter(|p| in_selection_for(std::slice::from_ref(selector), p, apfs))
             .collect();
         per_selector.push((selector.clone(), matched.len()));
         if matched.is_empty() {
-            empty.push((selector.clone(), near_misses(&all_paths, selector)));
+            empty.push((
+                selector.clone(),
+                near_misses_for(&all_paths, selector, apfs),
+            ));
             continue;
         }
         for path in matched {
@@ -315,6 +354,7 @@ pub(super) fn state_floors(
     registry: &checkpoint_history::lanes::LaneRegistryReader,
     record: &checkpoint_format::records::CheckpointRecord,
     target_root: &Path,
+    authority: Option<&LiveTreeAuthority>,
 ) -> Result<Vec<PathBuf>, checkpoint_format::CheckpointError> {
     // A checkpoint WITHOUT a state lane declares no floors; a state lane
     // that exists but cannot be read refuses rather than dropping them.
@@ -326,9 +366,10 @@ pub(super) fn state_floors(
     )
     .map_err(flatten)?
     {
-        Some(state_payload) => Ok(floors_inside_root(
+        Some(state_payload) => Ok(floors_inside_root_for(
             target_root,
             &state_floor_rows(&state_payload),
+            authority,
         )),
         None => Ok(Vec::new()),
     }

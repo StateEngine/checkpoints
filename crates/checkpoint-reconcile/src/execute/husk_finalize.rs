@@ -30,6 +30,7 @@ pub(crate) fn phase_husk_pass(
     let root_real = &site.root_real;
     let mut removed_dirs = Vec::new();
     let mut kept_dirs: Vec<(String, String)> = Vec::new();
+    let paths = site.effect_paths();
     for dir in emptied_dirs {
         // RE-RESOLVED here: containment via the walk itself; boundaries by name.
         let display = root_real.join(dir.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -39,6 +40,7 @@ pub(crate) fn phase_husk_pass(
             site.plan.store_root_real.as_deref(),
             &site.plan.floor_paths,
             site.authority.name_semantics(),
+            site.authority.apfs_boundary_names(),
             &|rel| site.authority.folds_under(rel),
         )
         .is_some()
@@ -46,8 +48,13 @@ pub(crate) fn phase_husk_pass(
             kept_dirs.push((dir.clone(), "protected boundary".to_string()));
             continue;
         }
+        if let Err(error) = paths.check_husk(dir) {
+            kept_dirs.push((dir.clone(), error.code.to_string()));
+            continue;
+        }
         match site.rooted.remove_empty_dir_no_xdev(dir) {
             Ok(()) => {
+                paths.record_husk_removal(dir);
                 removed_dirs.push(dir.clone());
                 // PER-EFFECT GRANULARITY:
                 // the same law mid-delete carries — a kill between two

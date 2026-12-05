@@ -118,6 +118,7 @@ fn random_case(seed: u64) -> Case {
     };
 
     let policy = ReconcilePolicy {
+        apfs_names: None,
         scope: if rng.below(4) == 0 {
             Some(vec!["src".to_string()])
         } else {

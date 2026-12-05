@@ -34,7 +34,7 @@ use crate::interrupted::{
     bind_root, refuse_if_held_record_open, refuse_if_restore_record_open, RestoreRun,
 };
 use crate::plan::{
-    build_restore_plan, captured_paths, floors_inside_root, open_authority, state_floor_rows,
+    build_restore_plan, captured_paths, floors_inside_root_for, open_authority, state_floor_rows,
     PlannedRestore,
 };
 use crate::restore_guard::RestoreGuard;
@@ -771,7 +771,7 @@ fn prepare_files(
     let floor_paths =
         match read_manifest_if_present(&blobs, &registry, &record, STATE_LANE).map_err(flatten)? {
             Some(state_payload) => {
-                floors_inside_root(&root_resolved, &state_floor_rows(&state_payload))
+                floors_inside_root_for(&root_resolved, &state_floor_rows(&state_payload), authority)
             }
             None => Vec::new(),
         };

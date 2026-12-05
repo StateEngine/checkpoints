@@ -24,6 +24,7 @@ pub(super) fn walk_with<D: DirHandle + Sync>(
     budgets: WalkBudgets,
     observe: Option<ObserveOptions<'_>>,
     strict: bool,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
 ) -> Result<ObservedWalk, CheckpointError> {
     let mut walker = Walker {
         root,
@@ -33,7 +34,11 @@ pub(super) fn walk_with<D: DirHandle + Sync>(
         visited: 0,
         path_bytes: 0,
         out: ObservedWalk::default(),
-        protection: Protection::new(boundary, observe.map_or(&[], |o| o.extra_protected_names)),
+        protection: Protection::new(
+            boundary,
+            observe.map_or(&[], |o| o.extra_protected_names),
+            apfs,
+        ),
         observe,
         mounts: HashSet::new(),
         table_unreadable: false,

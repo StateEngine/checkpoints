@@ -117,6 +117,7 @@ pub(crate) fn diff_tree_with_budget(
     let source_manifest = TreeManifest::from_payload(&from_payload)?;
     let names = checkpoint_fs::name_semantics_at(&root_path);
     let policy = ReconcilePolicy {
+        apfs_names: None,
         // NEVER REFUSED FOR A ROOT MISMATCH: this verb
         // writes nothing, so it compares anyway — and SAYS SO below.
         accept_different_root: true,

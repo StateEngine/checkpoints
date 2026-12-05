@@ -418,6 +418,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     // checkpoint-store/tests/lock_takeover.rs.
     "fs:removal-identity-checked-before-rename",
     "fs:removal-renamed-before-verify",
+    // Staged restore bytes are ready and the guarded replacement has not
+    // displaced the old entry. See APFS_RESTORE_PAUSE_POINTS.
+    "fs:staged-before-replace",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -525,6 +528,10 @@ pub const RESTORE_PAUSE_POINTS: &[&str] = &[
     "restore:rescued-before-intent",
     "restore:written-before-verify",
 ];
+
+/// The native APFS restore slice, engaged by the staged rename test in
+/// `crates/checkpoint-reconcile/tests/macos_restore_names.rs`.
+pub const APFS_RESTORE_PAUSE_POINTS: &[&str] = &["fs:staged-before-replace"];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two
 /// real processes in `crates/checkpoint-fs/tests/windows_leg.rs`.

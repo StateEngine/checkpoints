@@ -13,6 +13,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 
 use super::{refuse, Site};
 use crate::announce::ManifestEntry;
+use crate::apfs::ObservedPaths;
 use crate::describe::{measure_content, MeasurementFailure};
 
 fn unverified(path: &str, what: &str) -> CheckpointError {
@@ -38,9 +39,35 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             JsonObject::new(),
         )
     })?;
+    let is_writable = |path: &str| {
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        VERIFICATION_BOUNDARY_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+        !site.skipped_writes.contains(path)
+    };
+    let recreated_dirs = site
+        .authority
+        .apfs_names()
+        .filter(|_| !site.plan.delete_paths.is_empty())
+        .map(|apfs| {
+            let writes = site
+                .plan
+                .entries
+                .iter()
+                .map(ManifestEntry::path)
+                .filter(|path| is_writable(path));
+            ObservedPaths::new(apfs, writes)
+        });
     for path in &site.plan.delete_paths {
         match site.rooted.metadata(path) {
             Ok(None) => {}
+            Ok(Some(meta))
+                if meta.kind == checkpoint_fs::EntryKind::Dir
+                    && recreated_dirs.as_ref().is_some_and(|dirs| {
+                        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+                        VERIFICATION_DIRECTORY_LOOKUPS
+                            .with(|lookups| lookups.set(lookups.get() + 1));
+                        dirs.contains_directory(path)
+                    }) => {}
             Ok(Some(_)) => return Err(unverified(path, "is still there")),
             Err(e) => {
                 return Err(unverified(
@@ -50,17 +77,9 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
             }
         }
     }
-    let boundary_skipped = |rel: &str| {
-        site.plan.inert_by_boundary.iter().any(|(p, _)| p == rel)
-            || site
-                .plan
-                .protected_by_boundary
-                .iter()
-                .any(|(p, _)| p == rel)
-    };
     for entry in &site.plan.entries {
         let rel = entry.path();
-        if boundary_skipped(rel) {
+        if !is_writable(rel) {
             continue;
         }
         match entry {
@@ -87,4 +106,12 @@ pub(crate) fn verify_outcome(site: &Site<'_>) -> Result<(), CheckpointError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    pub(super) static VERIFICATION_BOUNDARY_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static VERIFICATION_DIRECTORY_LOOKUPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }

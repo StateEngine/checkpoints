@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use checkpoint_fs::apfs::{ApfsNameKey, ApfsNamePolicy};
+
 use crate::announce::{Announcement, ManifestEntry};
 
 /// Emptied dirs (deepest-first) and kept dirs with remaining-child counts.
@@ -11,6 +13,17 @@ pub type EmptiedReport = (Vec<String>, Vec<(String, usize)>);
 pub fn apply_emptied_report(report: &EmptiedReport, announcement: &mut Announcement) {
     announcement.emptied_dirs = report.0.clone();
     announcement.kept_dirs = report.1.clone();
+}
+
+fn path_key(policy: ApfsNamePolicy, path: &str) -> Vec<ApfsNameKey> {
+    path.split('/')
+        .map(|part| policy.comparison_key(part))
+        .collect()
+}
+
+fn key_prefix_matches(prefix: &[ApfsNameKey], path: &[ApfsNameKey]) -> bool {
+    path.get(..prefix.len())
+        .is_some_and(|head| prefix.iter().zip(head).all(|(a, b)| a.collides_with(b)))
 }
 
 /// Faithful to `describeEmptiedDirectories`:
@@ -26,13 +39,6 @@ pub fn derive_emptied_directories(
 ) -> std::io::Result<EmptiedReport> {
     use checkpoint_fs::backend::EntryKind;
     let rooted = authority.rooted();
-
-    let survives = |dir: &str| {
-        let prefix = format!("{dir}/");
-        manifest_entries
-            .iter()
-            .any(|e| e.path().starts_with(&prefix))
-    };
 
     // Every PROPER ancestor of a doomed path, deepest first.
     let mut candidates: Vec<String> = Vec::new();
@@ -52,10 +58,36 @@ pub fn derive_emptied_directories(
             .then(a.cmp(b))
     });
 
+    let keys = authority
+        .apfs_names()
+        .filter(|_| !candidates.is_empty())
+        .map(|policy| {
+            let doomed_keys = doomed
+                .iter()
+                .map(|path| path_key(policy, path))
+                .collect::<Vec<_>>();
+            let manifest_keys = manifest_entries
+                .iter()
+                .map(|entry| path_key(policy, entry.path()))
+                .collect::<Vec<_>>();
+            (policy, doomed_keys, manifest_keys)
+        });
+
     let mut emptied: BTreeSet<String> = BTreeSet::new();
     let mut kept: Vec<(String, usize)> = Vec::new();
     for dir in candidates {
-        if survives(&dir) {
+        let survives = if let Some((policy, _, manifest_keys)) = &keys {
+            let key = path_key(*policy, &dir);
+            manifest_keys
+                .iter()
+                .any(|path| key_prefix_matches(&key, path))
+        } else {
+            let prefix = format!("{dir}/");
+            manifest_entries
+                .iter()
+                .any(|entry| entry.path().starts_with(&prefix))
+        };
+        if survives {
             continue;
         }
         // Fail-safe-by-design: absent/unreadable/refused ->
@@ -71,7 +103,14 @@ pub fn derive_emptied_directories(
                 if c.kind == EntryKind::Dir {
                     !emptied.contains(&rel)
                 } else {
-                    !doomed.contains(&rel)
+                    if let Some((policy, doomed_keys, _)) = &keys {
+                        let child = path_key(*policy, &rel);
+                        !doomed_keys.iter().any(|path| {
+                            path.len() == child.len() && key_prefix_matches(path, &child)
+                        })
+                    } else {
+                        !doomed.contains(&rel)
+                    }
                 }
             })
             .count();

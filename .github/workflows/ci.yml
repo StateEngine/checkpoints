@@ -267,6 +267,8 @@ jobs:
             -p checkpoint-capture \
             -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
             || status=1
+          cargo test --locked -p checkpoint-reconcile --lib \
+            execute::apfs::tests:: || status=1
           exit $status
 
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
@@ -292,7 +294,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: apfs
-      - run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-cli --tests
+      - run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
         run: |
           set -euo pipefail

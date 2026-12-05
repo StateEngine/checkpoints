@@ -26,6 +26,46 @@ fn case_insensitive_destinations_refuse_folded_collisions() {
 }
 
 #[test]
+fn apfs_fallback_checks_names_only_for_entries_that_can_be_written() {
+    let source = manifest(vec![
+        mfile("safe.txt", 'a', 3, None),
+        mfile(".git/Config", 'b', 3, None),
+        mfile(".GIT/config", 'c', 3, None),
+    ]);
+    let destination = observation(vec![]);
+    let policy =
+        posix_policy().for_destination(checkpoint_fs::NameSemantics::of_linux_magic(0x2011_BAB0));
+    assert_eq!(
+        plan_reconcile(&source, &destination, &policy)
+            .unwrap_err()
+            .code,
+        "files/case-collision"
+    );
+
+    let policy = ReconcilePolicy {
+        apfs_names: Some(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE),
+        ..policy
+    };
+    let source = manifest(
+        source
+            .entries()
+            .iter()
+            .cloned()
+            .chain([
+                mfile(".git/bad?.txt", 'd', 3, None),
+                mfile(".git/GIT~1", 'e', 3, None),
+            ])
+            .collect(),
+    );
+    let plan = plan_reconcile(&source, &destination, &policy).unwrap();
+    assert!(matches!(
+        plan.effects.as_slice(),
+        [Effect::CreateFile { path, .. }] if path == "safe.txt"
+    ));
+    assert_eq!(plan.conflicts.len(), 4);
+}
+
+#[test]
 fn the_case_collision_refusal_names_the_same_pairs_in_any_manifest_order() {
     let policy = ReconcilePolicy {
         case_insensitive: true,

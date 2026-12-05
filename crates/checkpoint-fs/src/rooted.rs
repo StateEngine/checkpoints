@@ -174,6 +174,17 @@ pub enum Existing<'a> {
 /// replaced. An `Err` stops the step before it touches the entry.
 pub type ExistingGuard<'g> = &'g dyn Fn(Existing<'_>) -> Result<(), CheckpointError>;
 
+/// The two observations of a staged write's held destination directory.
+#[derive(Clone, Copy)]
+pub enum WriteStagingPhase {
+    Created,
+    BeforeReplace,
+}
+
+/// Check the held parent and the temporary spelling before any displacement.
+pub type WriteStagingCheck<'a, D> =
+    &'a mut dyn FnMut(&D, &str, WriteStagingPhase) -> Result<(), CheckpointError>;
+
 /// An entry held open for a [`ExistingGuard`] and the step after it.
 pub(crate) enum Held {
     Absent,

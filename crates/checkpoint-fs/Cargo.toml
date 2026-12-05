@@ -17,6 +17,8 @@ getrandom = { workspace = true }
 # containment tests compare against (docs/DEPENDENCY_POLICY.md, cap-std).
 # Linux-only comparison backend; the module is cfg(target_os = "linux").
 cap-std = "3"
+# APFS comparison is available to the pure planner on any host.
+unicode-normalization = { version = "0.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process", "system"] }
@@ -24,7 +26,6 @@ rustix = { version = "1", features = ["fs", "process", "system"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Directory Services account lookup (docs/DEPENDENCY_POLICY.md).
 nix = { version = "0.32", default-features = false, features = ["user"] }
-unicode-normalization = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # Recorded in docs/DEPENDENCY_POLICY.md for
@@ -46,10 +47,6 @@ windows-sys = { version = "0.59", features = [
 [dev-dependencies]
 # Test-only digests of published bytes (tests/promote_hardening.rs).
 sha2.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Exercise the APFS comparison profile without building it into Linux binaries.
-unicode-normalization = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dev-dependencies]
 # One test loads a DLL into the test process to prove the replace probe sees a

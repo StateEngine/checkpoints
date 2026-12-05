@@ -58,6 +58,18 @@ impl<D: DirHandle> RootedDir<D> {
     /// Each opened or freshly created component is forbidden-identity
     /// checked before the walk descends through it.
     pub fn ensure_dir_all(&self, rel: &str) -> Result<(), CheckpointError> {
+        self.ensure_dir_all_with(rel, |_, _| Ok(()), |_, _| {})
+    }
+
+    /// Create the directory chain with a check before each mkdir attempt and
+    /// a notification after success. Both callbacks receive the held parent
+    /// and the path components up to and including the child.
+    pub fn ensure_dir_all_with(
+        &self,
+        rel: &str,
+        mut before_create: impl FnMut(&D, &[String]) -> Result<(), CheckpointError>,
+        mut created: impl FnMut(&D, &[String]),
+    ) -> Result<(), CheckpointError> {
         let components = validate_rel_path(rel)?;
         // FAST START: find the DEEPEST EXISTING prefix with one no-follow
         // multi-component open per candidate (longest first), then run the
@@ -90,7 +102,7 @@ impl<D: DirHandle> RootedDir<D> {
                 self.root_handle_clone()?
             }
         };
-        for component in &components[start..] {
+        for (index, component) in components.iter().enumerate().skip(start) {
             let name = OsStr::new(component);
             match self.open_dir_step(&dir, name) {
                 Ok(child) => {
@@ -98,17 +110,14 @@ impl<D: DirHandle> RootedDir<D> {
                     dir = child;
                 }
                 Err(e) if is_absent(&e) => {
-                    dir.create_dir(name)
-                        .or_else(|e| {
-                            // Lost a creation race: re-open, which also
-                            // type-checks whatever won the race.
-                            if e.kind() == io::ErrorKind::AlreadyExists {
-                                Ok(())
-                            } else {
-                                Err(e)
-                            }
-                        })
-                        .map_err(|e| io_err(e, "create_dir", rel))?;
+                    let child_path = &components[..=index];
+                    before_create(&dir, child_path)?;
+                    match dir.create_dir(name) {
+                        Ok(()) => created(&dir, child_path),
+                        // Re-open and type-check the winner of a creation race.
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(io_err(e, "create_dir", rel)),
+                    }
                     let child = self
                         .open_dir_step(&dir, name)
                         .map_err(|e| self.step_err(e, rel))?;

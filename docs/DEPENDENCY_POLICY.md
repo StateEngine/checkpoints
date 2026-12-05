@@ -41,7 +41,7 @@ record here.
 | `windows-sys` 0.59 (Windows only) | Hand-rolled Win32 declarations are a bigger risk than Microsoft's maintained bindings. | `checkpoint-fs/tests/windows_leg.rs` (run on Windows only) |
 | `rustix` 1.1 (Unix only, features `fs`, `process`, `system`) | `renameat2(RENAME_NOREPLACE)` and `openat2(RESOLVE_NO_XDEV)` are the kernel primitives that close the check-then-rename overwrite race and the mount-crossing race; path-based emulation is not safe. | `checkpoint-fs/tests/removal_witness.rs`, `checkpoint-fs/src/rooted/tests.rs :: inner_bind_mount_is_refused_by_the_kernel`, `checkpoint-cli/tests/ws_reclaim_mounts.rs` |
 | `nix` 0.32 (macOS only, no default features, feature `user`) | The safe `User::from_uid` wrapper queries the system account database for home-store discovery. It replaces a direct `getpwuid_r` FFI call that the unsafe policy forbids. | `checkpoint-fs/src/account.rs` and `checkpoint-cli/tests/macos_scope.rs` (native macOS only) |
-| `unicode-normalization` 0.1 (macOS and Linux unit tests, no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
+| `unicode-normalization` 0.1 (no default features) | Canonical decomposition for APFS restore name comparison. Hand-maintaining Unicode decomposition tables would risk missing aliases. | `checkpoint-fs/src/apfs.rs`, `checkpoint-fs/tests/name_semantics.rs`, `checkpoint-fs/tests/macos_name_admission.rs` |
 | `aes-gcm` 0.10 (features `aes`, `alloc`) | Hand-rolled AES-GCM is a bigger risk than the RustCrypto AEAD. | `checkpoint-integrity/src/crypto/tests.rs :: gcm_nist_zero_vector_seal_and_both_opens`, `seal_and_legacy_open_agree_on_randomized_material`; `checkpoint-integrity/tests/crypto_seal.rs` |
 | `hkdf` 0.12 | Same reasoning for HKDF-SHA256 (RFC 5869). | `crypto/tests.rs :: hkdf_rfc5869_case1_both_implementations`, `hkdf_matches_legacy_on_random_material` |
 | `scrypt` 0.11 | Same reasoning for scrypt (RFC 7914). | `crypto/tests.rs :: scrypt_rfc7914_empty_both_implementations`, `scrypt_rfc7914_password_both_implementations`, `scrypt_store_defaults_match_between_implementations` |
@@ -433,10 +433,10 @@ is (MIT OR Apache-2.0) AND Unicode-3.0. Its sole locked dependency is `tinyvec`
 1.13.3 (Zlib OR Apache-2.0 OR MIT), which forbids unsafe code. The normalization
 crate has internal unchecked character conversions in its Hangul algorithms.
 The policy uses its safe decomposition API for Unicode component keys.
-Neither package had an entry in RustSec when assessed. The dependency is
-macOS-only in production, with a Linux dev-dependency for the portable unit
-tests. Remove the APFS policy in `checkpoint-fs/src/apfs.rs`, its tests, and
-the two target-specific dependency entries to drop it.
+Neither package had an entry in RustSec when assessed. The pure planner can
+compare APFS names on any host. Live restore selects the policy on macOS.
+Remove the APFS policy in `checkpoint-fs/src/apfs.rs`, its callers and tests,
+and the dependency entry to drop it.
 
 **`cap-std`** was evaluated as the Linux containment backend and rejected for
 production. It is a sound containment engine, but it adds four transitive crates

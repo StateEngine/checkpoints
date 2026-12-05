@@ -55,6 +55,7 @@ pub(crate) fn boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     // Where the destination opens (or may open) one name for another,
@@ -76,7 +77,9 @@ pub(crate) fn boundary_for(
         .join("/");
     let judge = |fold: bool| -> Option<String> {
         let inside = |dir: &Path| {
-            if fold {
+            if let Some(policy) = apfs {
+                policy.strip_prefix(dir, resolved).is_some()
+            } else if fold {
                 is_inside_dir_any_case(dir, resolved)
             } else {
                 is_inside_dir(dir, resolved)
@@ -88,13 +91,18 @@ pub(crate) fn boundary_for(
         if floor_paths.iter().any(|floor| inside(floor)) {
             return Some("state-lane-floor".to_string());
         }
-        let protected = if fold {
+        let protected = if let Some(policy) = apfs {
+            policy.protected_metadata_name(&joined)
+        } else if fold {
             checkpoint_fs::ntfs::protected_metadata_name_any_case(&joined)
         } else {
             checkpoint_format::layout::protected_metadata_name(&joined)
         };
         protected.map(str::to_string)
     };
+    if apfs.is_some() {
+        return judge(false);
+    }
     if names.folds_boundaries() {
         return judge(true);
     }
@@ -119,6 +127,7 @@ pub(crate) fn write_boundary_for(
     store_root_real: Option<&Path>,
     floor_paths: &[PathBuf],
     names: checkpoint_fs::NameSemantics,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
     folds_under: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
     if let Some(boundary) = boundary_for(
@@ -127,6 +136,7 @@ pub(crate) fn write_boundary_for(
         store_root_real,
         floor_paths,
         names,
+        apfs,
         folds_under,
     ) {
         return Some(boundary);
@@ -155,14 +165,7 @@ pub(crate) fn write_boundary_for(
 /// [`is_inside_dir`] with each component compared under the NTFS fold. For
 /// boundaries only.
 fn is_inside_dir_any_case(dir: &Path, candidate: &Path) -> bool {
-    let mut got = candidate.components();
-    dir.components().all(|want| match (want, got.next()) {
-        (Component::Normal(a), Some(Component::Normal(b))) => {
-            checkpoint_fs::ntfs::same_name_any_case(&a.to_string_lossy(), &b.to_string_lossy())
-        }
-        (a, Some(b)) => a == b,
-        (_, None) => false,
-    })
+    checkpoint_fs::ntfs::strip_boundary_prefix_any_case(dir, candidate).is_some()
 }
 
 /// `isInsideDir`: true when candidate IS the dir or sits beneath it.
@@ -252,6 +255,7 @@ pub fn resolve_for_unlink(
         store_root_real,
         floor_paths,
         authority.name_semantics(),
+        authority.apfs_boundary_names(),
         &|rel| authority.folds_under(rel),
     ) {
         return UnlinkResolution::Protected { resolved, boundary };
@@ -320,7 +324,15 @@ mod tests {
         let store = PathBuf::from("/p/.checkpoints");
         let floors = vec![PathBuf::from("/p/node_modules/.state")];
         let ask = |rel: &str, names| {
-            boundary_for(&root.join(rel), root, Some(&store), &floors, names, &never)
+            boundary_for(
+                &root.join(rel),
+                root,
+                Some(&store),
+                &floors,
+                names,
+                None,
+                &never,
+            )
         };
         for (rel, want) in [
             (".GIT/hooks/post-checkout", ".git"),
@@ -348,8 +360,9 @@ mod tests {
     #[test]
     fn a_write_through_an_alias_is_a_boundary_where_the_destination_has_them() {
         let root = Path::new("/p");
-        let write =
-            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
+        let write = |rel: &str, names| {
+            write_boundary_for(&root.join(rel), root, None, &[], names, None, &never)
+        };
         assert_eq!(
             write("GIT~1/hooks/x", NTFS).as_deref(),
             Some("possible-8.3-short-name")
@@ -362,7 +375,7 @@ mod tests {
         assert_eq!(write(".git./hooks/x", POSIX), None);
         // A delete names the long name a listing gave it: never refused here.
         assert_eq!(
-            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS, &never),
+            boundary_for(&root.join("PROGRA~1"), root, None, &[], NTFS, None, &never),
             None
         );
     }
@@ -373,8 +386,9 @@ mod tests {
     #[test]
     fn uncertain_and_casefold_destinations_are_judged_apart() {
         let root = Path::new("/p");
-        let at =
-            |rel: &str, names| write_boundary_for(&root.join(rel), root, None, &[], names, &never);
+        let at = |rel: &str, names| {
+            write_boundary_for(&root.join(rel), root, None, &[], names, None, &never)
+        };
         assert_eq!(at(".GIT/config", UNKNOWN).as_deref(), Some(".git"));
         assert_eq!(
             at("GIT~1/config", UNKNOWN).as_deref(),
@@ -395,7 +409,8 @@ mod tests {
             asked.borrow_mut().push(rel.to_string());
             rel.starts_with("steam/")
         };
-        let ask = |rel: &str| boundary_for(&root.join(rel), root, None, &[], POSIX, &folds_under);
+        let ask =
+            |rel: &str| boundary_for(&root.join(rel), root, None, &[], POSIX, None, &folds_under);
         assert_eq!(ask("steam/.GIT/hooks/x").as_deref(), Some(".git"));
         assert_eq!(ask("other/.GIT/hooks/x"), None);
         assert_eq!(ask("steam/.git/hooks/x").as_deref(), Some(".git"));

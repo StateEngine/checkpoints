@@ -28,7 +28,7 @@ use crate::ignore::{read_ignore, IgnoreSet};
 use crate::stable_read::{read_buffered_reserved, RaceProbe, MAX_CAPTURE_FILE_BYTES};
 use crate::stat_cache::{StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
-use crate::walk::{walk_tree, Boundary, WalkBudgets, WalkEntryKind};
+use crate::walk::{Boundary, WalkBudgets, WalkEntryKind};
 
 /// The publisher seam: content reaches the caller's store in ONE pass.
 /// Called exactly once per captured file with that file's COMPLETE bytes,
@@ -346,6 +346,23 @@ where
     capture_files_cached(root_path, root, request, sink, probe, None)
 }
 
+/// Capture a rescue using the destination's restore comparison when supplied.
+pub fn capture_files_for_restore<D, S, P>(
+    root_path: &Path,
+    root: &RootedDir<D>,
+    request: CaptureRequest,
+    sink: &mut S,
+    probe: &P,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+) -> Result<CaptureOutcome, CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: CaptureSink,
+    P: RaceProbe + Sync,
+{
+    capture_files_inner(root_path, root, request, sink, probe, None, apfs)
+}
+
 /// Actual read-ahead buffer capacity, including completed results and the
 /// consumer's file until publication finishes. The oldest file alone may
 /// add up to the configured per-file limit to guarantee progress on growth.
@@ -379,6 +396,23 @@ where
     S: CaptureSink,
     P: RaceProbe + Sync,
 {
+    capture_files_inner(root_path, root, request, sink, probe, cache, None)
+}
+
+fn capture_files_inner<D, S, P>(
+    root_path: &Path,
+    root: &RootedDir<D>,
+    request: CaptureRequest,
+    sink: &mut S,
+    probe: &P,
+    cache: Option<&StatCacheOptions>,
+    apfs: Option<checkpoint_fs::apfs::ApfsBoundaryPolicy>,
+) -> Result<CaptureOutcome, CheckpointError>
+where
+    D: DirHandle + Sync,
+    S: CaptureSink,
+    P: RaceProbe + Sync,
+{
     // NOT the machine's current ignore set — the one in force at capture.
     let ignore = match &request.ignore {
         Some(explicit) => explicit.clone(),
@@ -391,7 +425,8 @@ where
         None => Boundary::new(root_path).with_floor_paths(request.floor_paths.clone()),
     };
 
-    let walked_all = walk_tree(root, &boundary, &ignore, request.budgets)?;
+    let walked_all =
+        crate::walk::restore_walk(root, &boundary, &ignore, request.budgets, false, apfs)?;
     // The tree has been listed and no file has been read: the window in which
     // a restore that began now would rewrite files under the capture (the
     // restore guard is what keeps it out; see docs/HAZARDS.md R8).
@@ -404,7 +439,13 @@ where
         Some(selectors) => walked_all
             .entries
             .iter()
-            .filter(|entry| in_selection(selectors, &entry.path))
+            .filter(|entry| {
+                crate::ignore::in_selection_for(
+                    selectors,
+                    &entry.path,
+                    apfs.map(|policy| policy.names),
+                )
+            })
             .collect(),
     };
 

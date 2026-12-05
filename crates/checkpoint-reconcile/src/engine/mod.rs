@@ -244,8 +244,16 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
     options: &CoreOptions,
     effect: &MaterializeEffect,
 ) -> Result<EngineOutcome, EngineFailure> {
-    apply_effect_guarded(root, prefix, source, options, effect, None)
+    apply_effect_guarded(root, prefix, source, options, effect, None, None)
 }
+
+pub(crate) enum DestinationCheckPoint<'a, D> {
+    BeforeEffect,
+    Staging(&'a D, &'a str, checkpoint_fs::WriteStagingPhase),
+}
+
+pub(crate) type DestinationCheck<'a, D> =
+    &'a mut dyn FnMut(DestinationCheckPoint<'_, D>) -> Result<(), CheckpointError>;
 
 /// [`apply_effect_internal`] with a GUARD on whatever the effect would
 /// replace: a file or link effect shows `guard` the entry at the path, opened
@@ -253,6 +261,8 @@ pub(crate) fn apply_effect_internal<D: DirHandle, S: ?Sized + BlobSource>(
 /// replaces it, and does nothing to it if the guard refuses (the live
 /// restore's rescue check, `execute/rescue_check.rs`). The scratch rehearsal
 /// passes none: its destination is a fresh directory it made itself.
+/// The optional destination check runs before the filesystem effect and
+/// around staging for a guarded file replacement.
 pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
     root: &RootedDir<D>,
     prefix: &str,
@@ -260,6 +270,7 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
     options: &CoreOptions,
     effect: &MaterializeEffect,
     guard: Option<ExistingGuard<'_>>,
+    mut destination_check: Option<DestinationCheck<'_, D>>,
 ) -> Result<EngineOutcome, EngineFailure> {
     let full = |rel: &str| -> String {
         if prefix.is_empty() {
@@ -268,10 +279,16 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
             format!("{prefix}/{rel}")
         }
     };
+    let mut check_destination = || match destination_check {
+        Some(ref mut check) => check(DestinationCheckPoint::BeforeEffect)
+            .map_err(|error| fail(effect.path(), effect.origin(), error)),
+        None => Ok(()),
+    };
     match effect {
         MaterializeEffect::SetMode { path, mode } => {
             // PAUSE WINDOW: inputs observed, no fs mutation yet.
             checkpoint_format::seam::pause_point("materialize:pre-mode-set");
+            check_destination()?;
             // No-follow end to end; the fs layer masks with MODE_MASK.
             // Ok(None) = absent at apply time (C8): reported, not failed.
             match root.chmod(&full(path), *mode) {
@@ -297,6 +314,7 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
             // PAUSE WINDOW: observed, unmutated — hostile state planted here
             // meets create_symlink's own guard rails on release.
             checkpoint_format::seam::pause_point("materialize:pre-link-publish");
+            check_destination()?;
             // rm force + symlink(target, resolved) as ONE typed fs call: the
             // layer unlinks an existing file/link/special AS THE THING IT IS,
             // refuses a directory typed, stores the target verbatim, never
@@ -403,12 +421,23 @@ pub(crate) fn apply_effect_guarded<D: DirHandle, S: ?Sized + BlobSource>(
             } else {
                 PublishOptions::ATOMIC_ONLY
             };
-            let written = match guard {
+            check_destination()?;
+            let written = match (guard, destination_check) {
+                (Some(guard), Some(check)) => root.durable_write_replacing_with_staging_check(
+                    &full(path),
+                    &bytes,
+                    mode_applied,
+                    publish,
+                    guard,
+                    &mut |dir, staging, phase| {
+                        check(DestinationCheckPoint::Staging(dir, staging, phase))
+                    },
+                ),
                 // The live restore: the last look at what is replaced.
-                Some(guard) => {
+                (Some(guard), None) => {
                     root.durable_write_replacing(&full(path), &bytes, mode_applied, publish, guard)
                 }
-                None => match mode_applied {
+                (None, _) => match mode_applied {
                     Some(mode) => root.durable_write_with_mode(&full(path), &bytes, mode, publish),
                     None => root.durable_write(&full(path), &bytes, publish),
                 },

@@ -1,5 +1,12 @@
 //! Compiled literal and wildcard matching with bounded reusable scratch.
 
+use checkpoint_fs::apfs::ApfsNamePolicy;
+
+pub(super) fn apfs_text(policy: ApfsNamePolicy, text: &str) -> String {
+    let key = policy.comparison_key(text);
+    key.uppercase().unwrap_or_else(|| key.primary()).to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok {
     Lit(char),
@@ -11,6 +18,7 @@ enum Tok {
 #[derive(Debug, Clone)]
 pub(super) struct Compiled {
     anchored: bool,
+    all_descendants: bool,
     kind: Kind,
 }
 
@@ -33,6 +41,14 @@ enum Kind {
 
 impl Compiled {
     pub(super) fn new(pattern: &str) -> Self {
+        Self::compile(pattern, None)
+    }
+
+    pub(super) fn for_apfs(pattern: &str, policy: ApfsNamePolicy) -> Self {
+        Self::compile(pattern, Some(policy))
+    }
+
+    fn compile(pattern: &str, apfs: Option<ApfsNamePolicy>) -> Self {
         let anchored = pattern.starts_with('/');
         // One leading `/` and one trailing `/` stripped, each AT MOST once —
         // `replace(/^\//u)` / `replace(/\/$/u)` semantics, not `trim_matches`.
@@ -41,9 +57,37 @@ impl Compiled {
         let kind = if body.is_empty() {
             Kind::Never
         } else if !body.contains('*') {
-            Kind::Literal(body.to_string())
+            let literal = match apfs {
+                Some(policy) => body
+                    .split('/')
+                    .map(|part| apfs_text(policy, part))
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                None => body.to_string(),
+            };
+            Kind::Literal(literal)
         } else {
-            let toks = compile_body(body);
+            let mut toks = compile_body(body);
+            if let Some(policy) = apfs {
+                // Normalize literal runs after parsing the glob operators.
+                // An ignored Unicode character between stars cannot turn
+                // two component-local stars into a globstar.
+                let mut literal = String::new();
+                let mut normalized = Vec::new();
+                for token in toks {
+                    if let Tok::Lit(ch) = token {
+                        if ch != '/' {
+                            literal.push(ch);
+                            continue;
+                        }
+                    }
+                    normalized.extend(apfs_text(policy, &literal).chars().map(Tok::Lit));
+                    literal.clear();
+                    normalized.push(token);
+                }
+                normalized.extend(apfs_text(policy, &literal).chars().map(Tok::Lit));
+                toks = normalized;
+            }
             let lit_count = toks.iter().filter(|t| matches!(t, Tok::Lit(_))).count();
             let (mut best, mut run) = (String::new(), String::new());
             for tok in &toks {
@@ -66,13 +110,21 @@ impl Compiled {
                 needle: best,
             }
         };
-        Compiled { anchored, kind }
+        // In restore mode a matched directory protects its entire subtree.
+        // Exact capture keeps the legacy regexp descendant tail.
+        Compiled {
+            anchored,
+            all_descendants: apfs.is_some(),
+            kind,
+        }
     }
 
     pub(super) fn matches(&self, rel_path: &str) -> bool {
         match &self.kind {
             Kind::Never => false,
-            Kind::Literal(lit) => literal_matches(rel_path, lit, self.anchored),
+            Kind::Literal(lit) => {
+                literal_matches(rel_path, lit, self.anchored, self.all_descendants)
+            }
             Kind::Wild {
                 toks,
                 lit_count,
@@ -90,13 +142,22 @@ impl Compiled {
                             *lit_count,
                             rel_path.as_bytes(),
                             self.anchored,
+                            self.all_descendants,
                             cur,
                             next,
                         )
                     } else {
                         chars.clear();
                         chars.extend(rel_path.chars());
-                        wild_matches(toks, *lit_count, chars, self.anchored, cur, next)
+                        wild_matches(
+                            toks,
+                            *lit_count,
+                            chars,
+                            self.anchored,
+                            self.all_descendants,
+                            cur,
+                            next,
+                        )
                     }
                 })
             }
@@ -139,11 +200,10 @@ fn has_line_terminator(bytes: &[u8]) -> bool {
 /// A pattern with no `*`: the thing named by `lit` (plus everything below
 /// it). Unanchored, it may begin at the start of the path or after any `/`
 /// that is not preceded by a line terminator (the `(?:.*/)?` prefix
-/// cannot cross one), and it must end at the end of the path or at a `/`
-/// with no line terminator after it (the `(?:/.*)?` tail). Matching bytes is
-/// matching code points: UTF-8 is self-synchronizing and every start tried is
-/// a char boundary.
-fn literal_matches(path: &str, lit: &str, anchored: bool) -> bool {
+/// cannot cross one). It must end at the end of the path or at a `/`.
+/// APFS restore's walker prunes the whole matched subtree, so its full-path
+/// matcher accepts every descendant. Exact mode keeps the `(?:/.*)?` tail.
+fn literal_matches(path: &str, lit: &str, anchored: bool, all_descendants: bool) -> bool {
     let (p, l) = (path.as_bytes(), lit.as_bytes());
     if l.len() > p.len() {
         return false;
@@ -152,7 +212,9 @@ fn literal_matches(path: &str, lit: &str, anchored: bool) -> bool {
     loop {
         if p[start..].starts_with(l) {
             let end = start + l.len();
-            if end == p.len() || (p[end] == b'/' && !has_line_terminator(&p[end + 1..])) {
+            if end == p.len()
+                || (p[end] == b'/' && (all_descendants || !has_line_terminator(&p[end + 1..])))
+            {
                 return true;
             }
         }
@@ -248,6 +310,7 @@ fn wild_matches<U: Unit>(
     lit_count: usize,
     text: &[U],
     anchored: bool,
+    all_descendants: bool,
     cur: &mut Vec<bool>,
     next: &mut Vec<bool>,
 ) -> bool {
@@ -307,10 +370,12 @@ fn wild_matches<U: Unit>(
             return false;
         }
     }
-    // `(?:/.*)?`: every match covers the named thing and everything below
-    // it, so it may stop only at the end or at a `/` with no line
-    // terminator after it.
-    let last_terminator = text.iter().rposition(|c| c.is_terminator());
+    // In exact capture the legacy `(?:/.*)?` tail stops at a line terminator.
+    let last_terminator = if all_descendants {
+        None
+    } else {
+        text.iter().rposition(|c| c.is_terminator())
+    };
     (0..=len).any(|end| {
         cur[end]
             && (end == len

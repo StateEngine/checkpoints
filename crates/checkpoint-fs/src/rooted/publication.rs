@@ -11,8 +11,14 @@ use crate::path::validate_rel_path;
 use super::displace::{displace, settle, sibling_rel, Placement, Waiting, REPLACED_HALF_DONE};
 use super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, PublishOptions, PublishOutcome,
-    RootedDir, StagedPublication, MODE_MASK,
+    RootedDir, StagedPublication, WriteStagingCheck, WriteStagingPhase, MODE_MASK,
 };
+
+enum WritePlacement<'a, D> {
+    Replace,
+    NoReplace,
+    Guarded(ExistingGuard<'a>, Option<WriteStagingCheck<'a, D>>),
+}
 
 impl<D: DirHandle> Drop for StagedPublication<'_, D> {
     fn drop(&mut self) {
@@ -364,7 +370,7 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, None, options, None, false)
+        self.durable_write_inner(rel, bytes, None, options, WritePlacement::Replace)
     }
 
     /// [`durable_write`](Self::durable_write) carrying the published file's
@@ -383,7 +389,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: u32,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, Some(mode), options, None, false)
+        self.durable_write_inner(rel, bytes, Some(mode), options, WritePlacement::Replace)
     }
 
     /// [`durable_write`](Self::durable_write) /
@@ -405,7 +411,34 @@ impl<D: DirHandle> RootedDir<D> {
         options: PublishOptions,
         guard: ExistingGuard<'_>,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, mode, options, Some(guard), false)
+        self.durable_write_inner(
+            rel,
+            bytes,
+            mode,
+            options,
+            WritePlacement::Guarded(guard, None),
+        )
+    }
+
+    /// Guarded replacement with a check on the held parent after creating
+    /// the staging entry and again after staging, before displacement. A
+    /// refusal sweeps the temporary file and leaves the destination alone.
+    pub fn durable_write_replacing_with_staging_check(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+        options: PublishOptions,
+        guard: ExistingGuard<'_>,
+        staging_check: WriteStagingCheck<'_, D>,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(
+            rel,
+            bytes,
+            mode,
+            options,
+            WritePlacement::Guarded(guard, Some(staging_check)),
+        )
     }
 
     /// Atomically publish bytes only if the destination name is absent.
@@ -420,7 +453,7 @@ impl<D: DirHandle> RootedDir<D> {
         mode: Option<u32>,
         options: PublishOptions,
     ) -> Result<PublishOutcome, CheckpointError> {
-        self.durable_write_inner(rel, bytes, mode, options, None, true)
+        self.durable_write_inner(rel, bytes, mode, options, WritePlacement::NoReplace)
     }
 
     fn durable_write_inner(
@@ -429,8 +462,7 @@ impl<D: DirHandle> RootedDir<D> {
         bytes: &[u8],
         mode: Option<u32>,
         options: PublishOptions,
-        guard: Option<ExistingGuard<'_>>,
-        no_replace: bool,
+        placement: WritePlacement<'_, D>,
     ) -> Result<PublishOutcome, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let (parent_components, final_name) = components.split_at(components.len() - 1);
@@ -470,8 +502,7 @@ impl<D: DirHandle> RootedDir<D> {
             // before the publish rename.
             mode.map(|mode| mode & MODE_MASK),
             rel,
-            guard,
-            no_replace,
+            placement,
         );
         // The staging file is swept on any failure but one: when the old file
         // is already gone and the new one could not be put at its name, the
@@ -718,9 +749,11 @@ fn finish_write<D: DirHandle>(
     options: PublishOptions,
     mode: Option<u32>,
     rel: &str,
-    guard: Option<ExistingGuard<'_>>,
-    no_replace: bool,
+    mut placement: WritePlacement<'_, D>,
 ) -> Result<PublishOutcome, CheckpointError> {
+    if let WritePlacement::Guarded(_, Some(check)) = &mut placement {
+        check(dir, staging, WriteStagingPhase::Created)?;
+    }
     staged
         .write_all(bytes)
         .map_err(|e| io_err(e, "write staging", rel))?;
@@ -733,14 +766,20 @@ fn finish_write<D: DirHandle>(
         chmod_staged_file(&staged, mode, rel)?;
     }
     drop(staged);
-    match guard {
-        None if no_replace => dir
+    match placement {
+        WritePlacement::NoReplace => dir
             .rename_noreplace(OsStr::new(staging), dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename without replacing", rel))?,
-        None => dir
+        WritePlacement::Replace => dir
             .rename(OsStr::new(staging), dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", rel))?,
-        Some(guard) => replace_checked(dir, staging, final_name, rel, guard)?,
+        WritePlacement::Guarded(guard, check) => {
+            if let Some(check) = check {
+                checkpoint_format::seam::pause_point("fs:staged-before-replace");
+                check(dir, staging, WriteStagingPhase::BeforeReplace)?;
+            }
+            replace_checked(dir, staging, final_name, rel, guard)?;
+        }
     }
     let dir_synced = if options.fsync {
         dir.sync_dir().map_err(|e| io_err(e, "sync dir", rel))?

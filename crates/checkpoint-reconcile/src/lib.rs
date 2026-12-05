@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 
 pub mod announce;
+mod apfs;
 pub mod consequence_json;
 pub mod describe;
 pub mod engine;
@@ -133,6 +134,16 @@ pub struct RescueRef {
 /// protects nobody.
 pub trait RescueSink {
     fn capture(&self, root: &Path) -> Result<RescueRef, CheckpointError>;
+
+    /// Capture with the listed paths a restore will need to find in the
+    /// rescue. Sinks that capture the whole tree can use the default.
+    fn capture_with_required_paths(
+        &self,
+        root: &Path,
+        _required: &[&str],
+    ) -> Result<RescueRef, CheckpointError> {
+        self.capture(root)
+    }
 }
 
 /// The reference a [`RescueSink`] returns when the directory held nothing.
@@ -190,6 +201,8 @@ pub struct LiveTreeAuthority {
     rooted: PlatformRootedDir,
     /// The root's name rules, asked once of the held handle (W24).
     names: checkpoint_fs::NameSemantics,
+    apfs_names: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
+    native_apfs: bool,
     /// Directories below the root already asked whether they fold names
     /// (a `chattr +F` directory under a POSIX root; W24).
     dir_folds: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -244,20 +257,39 @@ impl LiveTreeAuthority {
                 "live-tree authority: root identity verification is unimplemented on this platform; refusing to mint (fail closed)",
             ));
         }
+        #[cfg(target_os = "macos")]
+        let apfs_probe = rooted.apfs_name_policy();
         let names = rooted
             .name_semantics()
             .or(checkpoint_fs::NameSemantics::PLATFORM);
-        Ok(LiveTreeAuthority {
+        let authority = LiveTreeAuthority {
             root_real,
             rooted,
             names,
+            apfs_names: None,
+            native_apfs: false,
             dir_folds: std::sync::Mutex::new(std::collections::HashMap::new()),
-        })
+        };
+        #[cfg(target_os = "macos")]
+        let authority = authority.with_macos_apfs_probe(apfs_probe);
+        Ok(authority)
+    }
+
+    #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+    fn with_macos_apfs_probe(mut self, probe: Option<checkpoint_fs::apfs::ApfsNamePolicy>) -> Self {
+        self.apfs_names = Some(probe.unwrap_or(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE));
+        self.native_apfs = probe.is_some();
+        self
     }
 
     /// Re-witness the root binding before each destructive phase.
     pub fn revalidate_binding(&self) -> Result<(), CheckpointError> {
         self.rooted.revalidate_binding()
+    }
+
+    /// Verify that another spelling of the root opens this held directory.
+    pub fn assert_root_path(&self, path: &Path) -> Result<(), CheckpointError> {
+        self.rooted.assert_path_binding(path)
     }
 
     /// The witnessed identity as a stable string for intent records.
@@ -274,6 +306,25 @@ impl LiveTreeAuthority {
     /// boundary the executor checks start from this answer.
     pub fn name_semantics(&self) -> checkpoint_fs::NameSemantics {
         self.names
+    }
+
+    /// The macOS restore comparison, conservatively folding even when the
+    /// filesystem cannot be identified as APFS.
+    pub fn apfs_names(&self) -> Option<checkpoint_fs::apfs::ApfsNamePolicy> {
+        self.apfs_names
+    }
+
+    pub(crate) fn folds_restore_boundaries(&self) -> bool {
+        !self.native_apfs && self.names.folds_boundaries()
+    }
+
+    /// The held destination's comparison for restore boundaries on macOS.
+    pub fn apfs_boundary_names(&self) -> Option<checkpoint_fs::apfs::ApfsBoundaryPolicy> {
+        self.apfs_names
+            .map(|names| checkpoint_fs::apfs::ApfsBoundaryPolicy {
+                names,
+                fold_destination: self.folds_restore_boundaries(),
+            })
     }
 
     /// Does the existing directory `rel_dir` (root-relative, `/`-separated;
@@ -350,6 +401,7 @@ impl LiveTreeAuthority {
         source: &S,
         effect: &MaterializeEffect,
         guard: Option<checkpoint_fs::ExistingGuard<'_>>,
+        destination_check: Option<crate::engine::DestinationCheck<'_, checkpoint_fs::PlatformDir>>,
     ) -> Result<EngineOutcome, EngineFailure> {
         crate::engine::apply_effect_guarded(
             &self.rooted,
@@ -364,6 +416,7 @@ impl LiveTreeAuthority {
             },
             effect,
             guard,
+            destination_check,
         )
     }
 
@@ -376,11 +429,12 @@ impl LiveTreeAuthority {
         boundary: &checkpoint_capture::walk::Boundary,
         ignore: &checkpoint_capture::ignore::IgnoreSet,
     ) -> Result<checkpoint_capture::walk::WalkOutput, CheckpointError> {
-        checkpoint_capture::walk::walk_tree_strict(
+        checkpoint_capture::walk::walk_tree_strict_for(
             self.rooted(),
             boundary,
             ignore,
             checkpoint_capture::walk::WalkBudgets::default(),
+            self.apfs_boundary_names(),
         )
         .map_err(|e| {
             checkpoint_format::error::refusal(

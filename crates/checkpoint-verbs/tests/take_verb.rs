@@ -174,6 +174,7 @@ fn dry_run_and_consented_run_agree() {
     assert_eq!(preview.deletes, real.deletes);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn selector_matching_nothing_is_a_typed_refusal_with_near_misses() {
     let w = two_line_world();
@@ -202,6 +203,14 @@ fn selector_matching_nothing_is_a_typed_refusal_with_near_misses() {
             "did you mean: src/a.mjs"
         ))
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn uppercase_selector_names_the_same_manifest_entry() {
+    let w = two_line_world();
+    let preview = take(&w, &["SRC/A.MJS"], false, true).unwrap();
+    assert_eq!(preview.taking, ["src/a.mjs"]);
 }
 
 #[test]

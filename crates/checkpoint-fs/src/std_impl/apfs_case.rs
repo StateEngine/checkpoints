@@ -26,6 +26,6 @@ impl StdDir {
         {
             return None;
         }
-        Some(ApfsNamePolicy::new(false))
+        Some(ApfsNamePolicy::CONSERVATIVE)
     }
 }

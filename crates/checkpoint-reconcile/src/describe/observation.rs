@@ -4,7 +4,7 @@
 //! plus RELATIVE plan/manifest entries and perform their own handle-
 //! relative observations. Callers cannot hand us pre-measured facts.
 
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use crate::announce::{
     Announcement, BlockedWrite, ClassifiedWrite, DeleteRow, ManifestEntry, OverwriteRow,
@@ -108,6 +108,17 @@ impl WriteDescription {
     }
 }
 
+pub(crate) fn skipped_write_paths<'a>(
+    protected: &'a [(String, String)],
+    inert: &'a [(String, String)],
+) -> HashSet<&'a str> {
+    inert
+        .iter()
+        .chain(protected)
+        .map(|(path, _)| path.as_str())
+        .collect()
+}
+
 /// Classify each manifest entry against the REAL destination through the
 /// owned handle. KEYED ON THE MANIFEST KIND:
 /// manifest link -> Relink unconditionally; destination link under a file
@@ -134,13 +145,12 @@ pub fn describe_write_set(
         ..WriteDescription::default()
     };
 
+    let skipped = skipped_write_paths(plan_protected_by_boundary, plan_inert_by_boundary);
     for entry in entries {
-        let path = entry.path().to_string();
-        if plan_inert_by_boundary.iter().any(|(p, _)| p == &path)
-            || plan_protected_by_boundary.iter().any(|(p, _)| p == &path)
-        {
+        if skipped.contains(entry.path()) {
             continue;
         }
+        let path = entry.path().to_string();
         let display = root_real.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Some(boundary) = crate::resolve::write_boundary_for(
             &display,
@@ -148,6 +158,7 @@ pub fn describe_write_set(
             store_root_real,
             floor_paths,
             authority.name_semantics(),
+            authority.apfs_boundary_names(),
             &|rel| authority.folds_under(rel),
         ) {
             out.write_refused.push(RefusedWrite {

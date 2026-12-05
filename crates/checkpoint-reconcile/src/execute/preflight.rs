@@ -94,6 +94,7 @@ pub(crate) struct KnownRefusal {
 pub(crate) fn known_refusals(
     announcement: &Announcement,
     case_insensitive: bool,
+    apfs: Option<checkpoint_fs::apfs::ApfsNamePolicy>,
 ) -> Vec<KnownRefusal> {
     let mut out = Vec::new();
     let mut push = |path: &str, kind: ErrorKind, code: &'static str, why: String| {
@@ -162,11 +163,13 @@ pub(crate) fn known_refusals(
             path.to_string()
         }
     };
-    let deleted: std::collections::HashSet<String> = announcement
-        .deletes
-        .iter()
-        .map(|row| key(&row.path))
-        .collect();
+    let deleted_paths = || announcement.deletes.iter().map(|row| row.path.as_str());
+    let deleted: std::collections::HashSet<String> = if apfs.is_none() {
+        deleted_paths().map(key).collect()
+    } else {
+        deleted_paths().map(str::to_string).collect()
+    };
+    let apfs_deletes = apfs.map(|policy| crate::apfs::ObservedPaths::new(policy, deleted_paths()));
     for row in &announcement.write_refused {
         match &row.kind {
             RefusalKind::OutsideRoot(resolved) => push(
@@ -196,7 +199,16 @@ pub(crate) fn known_refusals(
                 let cleared = row
                     .path
                     .match_indices('/')
-                    .any(|(at, _)| deleted.contains(&key(&row.path[..at])));
+                    .any(|(at, _)| {
+                        let parent = &row.path[..at];
+                        if let Some(paths) = &apfs_deletes {
+                            paths.find(parent).ok().flatten().is_some_and(|matched| {
+                                deleted.contains(&matched)
+                            })
+                        } else {
+                            deleted.contains(&key(parent))
+                        }
+                    });
                 if !cleared {
                     push(
                         &row.path,
@@ -253,13 +265,17 @@ pub(crate) fn known_refusal_error(rows: &[KnownRefusal]) -> CheckpointError {
 /// Refuse when any file the restore must replace or delete cannot be, or when
 /// the announcement already holds a refusal. Nothing has changed when this
 /// returns an error.
-pub(crate) fn refuse_if_blocked(
+pub(super) fn refuse_if_blocked(
     authority: &LiveTreeAuthority,
     announcement: &Announcement,
 ) -> Result<(), CheckpointError> {
     // Case-insensitive where the destination filesystem says so (NTFS on
     // Windows; FAT, exFAT, SMB, NTFS or a casefold root on Linux: W24).
-    let known = known_refusals(announcement, authority.name_semantics().case_insensitive);
+    let known = known_refusals(
+        announcement,
+        authority.name_semantics().case_insensitive,
+        authority.apfs_names(),
+    );
     if !known.is_empty() {
         return Err(known_refusal_error(&known));
     }
@@ -416,14 +432,14 @@ mod tests {
     }
 
     fn only(announcement: &Announcement) -> KnownRefusal {
-        let mut rows = known_refusals(announcement, false);
+        let mut rows = known_refusals(announcement, false, None);
         assert_eq!(rows.len(), 1, "{rows:?}");
         rows.remove(0)
     }
 
     #[test]
     fn a_clean_announcement_holds_no_refusal() {
-        assert!(known_refusals(&Announcement::default(), false).is_empty());
+        assert!(known_refusals(&Announcement::default(), false, None).is_empty());
     }
 
     #[test]
@@ -494,7 +510,7 @@ mod tests {
                 JsonObject::new(),
             )),
         });
-        assert!(known_refusals(&a, false).is_empty());
+        assert!(known_refusals(&a, false, None).is_empty());
     }
 
     /// A file where a parent directory belongs is removed by this very restore
@@ -506,31 +522,31 @@ mod tests {
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("a"));
-        assert!(known_refusals(&a, false).is_empty());
+        assert!(known_refusals(&a, false, None).is_empty());
 
         // deeper path, the file two levels up
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b/c"));
         a.deletes.push(delete_row("a"));
-        assert!(known_refusals(&a, false).is_empty());
+        assert!(known_refusals(&a, false, None).is_empty());
 
         // an unrelated delete clears nothing
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("x"));
-        assert_eq!(known_refusals(&a, false).len(), 1);
+        assert_eq!(known_refusals(&a, false, None).len(), 1);
 
         // the path itself on the delete list is no parent
         let mut a = Announcement::default();
         a.write_refused.push(structural("a/b"));
         a.deletes.push(delete_row("a/b"));
-        assert_eq!(known_refusals(&a, false).len(), 1);
+        assert_eq!(known_refusals(&a, false, None).len(), 1);
 
         // a different directory that merely starts with the same letters
         let mut a = Announcement::default();
         a.write_refused.push(structural("ab/c"));
         a.deletes.push(delete_row("a"));
-        assert_eq!(known_refusals(&a, false).len(), 1);
+        assert_eq!(known_refusals(&a, false, None).len(), 1);
     }
 
     /// On a case-insensitive destination (Windows) `README` on the delete list
@@ -543,14 +559,14 @@ mod tests {
         let mut a = Announcement::default();
         a.write_refused.push(structural("readme/x"));
         a.deletes.push(delete_row("README"));
-        assert!(known_refusals(&a, true).is_empty());
-        assert_eq!(known_refusals(&a, false).len(), 1);
+        assert!(known_refusals(&a, true, None).is_empty());
+        assert_eq!(known_refusals(&a, false, None).len(), 1);
         // the fold is the one the planner uses: a final sigma pairs with sigma
         let mut a = Announcement::default();
         a.write_refused.push(structural("\u{3b1}\u{3c3}/x"));
         a.deletes.push(delete_row("\u{391}\u{3a3}"));
-        assert!(known_refusals(&a, true).is_empty());
-        assert_eq!(known_refusals(&a, false).len(), 1);
+        assert!(known_refusals(&a, true, None).is_empty());
+        assert_eq!(known_refusals(&a, false, None).len(), 1);
     }
 
     #[test]
@@ -564,7 +580,7 @@ mod tests {
             path: "README".into(),
             resolved: PathBuf::from("/r/README"),
         });
-        let rows = known_refusals(&a, false);
+        let rows = known_refusals(&a, false, None);
         assert_eq!(rows.len(), 2);
         let error = known_refusal_error(&rows);
         assert_eq!(error.code, "EACCES", "the first row decides the code");

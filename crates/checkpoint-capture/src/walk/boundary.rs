@@ -1,5 +1,6 @@
 //! Lexical capture boundaries and per-entry protection policy.
 
+use checkpoint_fs::apfs::ApfsBoundaryPolicy;
 use std::path::{Path, PathBuf};
 
 /// The capture boundary: containment-computed, never string-prefixed, and
@@ -108,12 +109,24 @@ pub(super) struct Protection<'a> {
     store: Option<String>,
     floors: Vec<String>,
     extra_names: &'a [&'a str],
+    apfs: Option<ApfsBoundaryPolicy>,
 }
 
 impl<'a> Protection<'a> {
-    pub(super) fn new(boundary: &Boundary, extra_names: &'a [&'a str]) -> Self {
+    pub(super) fn new(
+        boundary: &Boundary,
+        extra_names: &'a [&'a str],
+        apfs: Option<ApfsBoundaryPolicy>,
+    ) -> Self {
+        let inside = |dir: &Path, candidate: &Path| match apfs {
+            Some(policy) => policy.strip_prefix(dir, candidate).is_some(),
+            None => is_inside_dir(dir, candidate),
+        };
         let relative = |dir: &Path| -> Option<String> {
-            let rest = dir.strip_prefix(&boundary.root).ok()?;
+            let rest = match apfs {
+                Some(policy) => policy.strip_prefix(&boundary.root, dir)?,
+                None => dir.strip_prefix(&boundary.root).ok()?,
+            };
             let parts: Vec<_> = rest
                 .components()
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -123,7 +136,7 @@ impl<'a> Protection<'a> {
         let mut everything = false;
         let mut store = None;
         if let Some(path) = &boundary.store_root {
-            if is_inside_dir(path, &boundary.root) {
+            if inside(path, &boundary.root) {
                 everything = true;
             } else {
                 store = relative(path);
@@ -131,7 +144,7 @@ impl<'a> Protection<'a> {
         }
         let mut floors = Vec::new();
         for path in &boundary.floor_paths {
-            if is_inside_dir(path, &boundary.root) {
+            if inside(path, &boundary.root) {
                 everything = true;
             } else if let Some(rel) = relative(path) {
                 floors.push(rel);
@@ -142,6 +155,7 @@ impl<'a> Protection<'a> {
             store,
             floors,
             extra_names,
+            apfs,
         }
     }
 
@@ -154,6 +168,16 @@ impl<'a> Protection<'a> {
 
     /// Is the entry `name`, at relative path `rel`, protected?
     pub(super) fn protects(&self, name: &str, rel: &str) -> bool {
+        if let Some(apfs) = self.apfs {
+            return self.everything
+                || apfs
+                    .protected_boundary(rel, self.store.as_deref(), &self.floors)
+                    .is_some()
+                || self
+                    .extra_names
+                    .iter()
+                    .any(|extra| apfs.names.same_component(extra, name));
+        }
         self.everything
             || rel == WORKSPACE_MARKER
             || VCS_METADATA_NAMES.contains(&name)
@@ -216,7 +240,7 @@ mod tests {
             "plain/file.txt",
         ];
         for boundary in &boundaries {
-            let protection = Protection::new(boundary, &[]);
+            let protection = Protection::new(boundary, &[], None);
             for rel in rels {
                 // Only entries whose ancestors are unprotected are ever met.
                 let mut ancestors_clear = true;

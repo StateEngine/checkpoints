@@ -63,6 +63,7 @@ pub(super) fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
 /// refused, modes unobservable) and is pinned by the Windows test below.
 pub(super) fn posix_policy() -> ReconcilePolicy {
     ReconcilePolicy {
+        apfs_names: None,
         case_insensitive: false,
         fold_destination_dirs: false,
         ntfs_names: false,

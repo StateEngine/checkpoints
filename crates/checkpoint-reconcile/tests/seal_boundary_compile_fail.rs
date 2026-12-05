@@ -135,7 +135,7 @@ use checkpoint_reconcile::LiveTreeAuthority;
 pub fn bypass(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let rooted = PlatformRootedDir::open(root)?;
     let authority = LiveTreeAuthority::from_rooted(rooted, root)?;
-    checkpoint_reconcile::write::resolve_for_write(&authority, "a/b/c.txt", None, &[])?;
+    checkpoint_reconcile::write::resolve_for_write(&authority, "a/b/c.txt", None, &[], &|_| Ok(()))?;
     Ok(())
 }
 "##;

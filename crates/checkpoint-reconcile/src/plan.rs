@@ -64,10 +64,14 @@
 
 use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue};
 
-use crate::glob::{in_selection, is_ignored};
+use crate::glob::is_ignored;
 use crate::manifest::{ManifestEntry, ObservedEntry, TreeManifest, TreeObservation, MODE_MASK};
 use crate::policy::{BoundaryPolicy, ReconcilePolicy};
 use crate::text::utf16_cmp;
+
+mod destination;
+use checkpoint_capture::in_selection_for;
+pub use destination::DestinationMatcher;
 
 /// Kind of an on-disk entry as the plan reports it (`"file"` / `"link"`,
 /// ).
@@ -470,82 +474,6 @@ fn case_collisions(paths: &[&str]) -> Vec<Collision> {
     out
 }
 
-/// Matching of a destination entry to a manifest entry whose DIRECTORY part is
-/// spelled differently by case only (see
-/// [`ReconcilePolicy::fold_destination_dirs`]). The key is the directory part
-/// under NTFS's fold plus the last component exactly. A key is used only when
-/// exactly one manifest entry and exactly one destination entry carry it.
-pub struct DestinationMatcher<'a> {
-    enabled: bool,
-    manifest_keys: std::collections::HashMap<String, usize>,
-    dest: std::collections::HashMap<String, (usize, &'a ObservedEntry)>,
-}
-
-impl<'a> DestinationMatcher<'a> {
-    /// A matcher for `source` against `dest` under `policy` (only
-    /// [`ReconcilePolicy::fold_destination_dirs`] is read).
-    pub fn new(policy: &ReconcilePolicy, source: &TreeManifest, dest: &'a TreeObservation) -> Self {
-        let enabled = policy.fold_destination_dirs;
-        let mut out = DestinationMatcher {
-            enabled,
-            manifest_keys: std::collections::HashMap::new(),
-            dest: std::collections::HashMap::new(),
-        };
-        if !enabled {
-            return out;
-        }
-        for entry in source.entries() {
-            *out.manifest_keys
-                .entry(Self::key(entry.path()))
-                .or_insert(0) += 1;
-        }
-        for entry in &dest.entries {
-            out.dest
-                .entry(Self::key(entry.path()))
-                .and_modify(|slot| slot.0 += 1)
-                .or_insert((1, entry));
-        }
-        out
-    }
-
-    fn key(path: &str) -> String {
-        match path.rfind('/') {
-            Some(at) => format!(
-                "{}/{}",
-                checkpoint_fs::ntfs::fold_for_ntfs(&path[..at]),
-                &path[at + 1..]
-            ),
-            None => path.to_string(),
-        }
-    }
-
-    /// The destination entry that stands for the manifest path `path` with
-    /// its directories spelled differently, if exactly one does.
-    pub fn counterpart(&self, path: &str) -> Option<&'a ObservedEntry> {
-        if !self.enabled {
-            return None;
-        }
-        let key = Self::key(path);
-        if self.manifest_keys.get(&key) != Some(&1) {
-            return None;
-        }
-        match self.dest.get(&key) {
-            Some((1, entry)) => Some(entry),
-            _ => None,
-        }
-    }
-
-    /// Whether the destination path `rel` is the unambiguous counterpart of
-    /// some manifest entry (so it is neither a stray nor a delete).
-    fn is_counterpart_of_a_manifest_entry(&self, rel: &str) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        let key = Self::key(rel);
-        self.manifest_keys.get(&key) == Some(&1) && matches!(self.dest.get(&key), Some((1, _)))
-    }
-}
-
 /// Plan the reconciliation of `source` (a captured tree manifest) onto
 /// `dest` (an observed tree) under `policy`.
 ///
@@ -599,11 +527,23 @@ pub fn plan_reconcile(
         });
     }
 
-    // Only what this run would write is judged by the two name checks below:
-    // a scoped restore (`take`) is judged on its selection, which is how the
-    // person gets round a name Windows cannot hold.
-    let is_written =
-        |e: &&ManifestEntry| scope.is_none_or(|selectors| in_selection(selectors, e.path()));
+    // Name admission for a scoped restore checks only the selection. With
+    // APFS comparison, all admission checks also exclude protected entries.
+    let is_written = |e: &&ManifestEntry| {
+        scope.is_none_or(|selectors| in_selection_for(selectors, e.path(), policy.apfs_names))
+    };
+    let boundary = BoundaryPolicy::new(policy);
+    let admitted_paths = || {
+        source
+            .entries()
+            .iter()
+            .filter(is_written)
+            .map(ManifestEntry::path)
+            .filter(|path| policy.apfs_names.is_none() || boundary.check(path).is_none())
+    };
+    if let Some(apfs) = policy.apfs_names {
+        crate::apfs::validate_paths(apfs, admitted_paths())?;
+    }
 
     // --- an NTFS destination cannot hold a name Windows will not create.
     // Judged here, before the first effect: the restore that used to start
@@ -611,12 +551,9 @@ pub fn plan_reconcile(
     // (`UNKNOWN: rename failed`), leaving an interrupted restore behind
     // (docs/HAZARDS.md W5, W4).
     if policy.ntfs_names {
-        let mut unwritable: Vec<(&str, &'static str)> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .filter_map(|e| {
-                checkpoint_fs::ntfs::unwritable_path_reason(e.path()).map(|why| (e.path(), why))
+        let mut unwritable: Vec<(&str, &'static str)> = admitted_paths()
+            .filter_map(|path| {
+                checkpoint_fs::ntfs::unwritable_path_reason(path).map(|why| (path, why))
             })
             .collect();
         if !unwritable.is_empty() {
@@ -666,11 +603,7 @@ pub fn plan_reconcile(
     // name an alias stands for cannot be known from the manifest, so every
     // short-name-shaped component is refused, before the first effect.
     if policy.refuse_aliases || policy.ntfs_names {
-        let mut aliases: Vec<&str> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .map(ManifestEntry::path)
+        let mut aliases: Vec<&str> = admitted_paths()
             .filter(|p| checkpoint_fs::ntfs::path_may_be_alias(p))
             .collect();
         if !aliases.is_empty() {
@@ -714,13 +647,8 @@ pub fn plan_reconcile(
     // --- case-insensitive destinations cannot hold manifest paths that fold
     // to the same name. The fold is NTFS's, per code point (see
     // `checkpoint_fs::ntfs::fold_for_ntfs`): `str::to_lowercase` is not it.
-    if policy.case_insensitive {
-        let paths: Vec<&str> = source
-            .entries()
-            .iter()
-            .filter(|e| is_written(e))
-            .map(ManifestEntry::path)
-            .collect();
+    if policy.apfs_names.is_none() && policy.case_insensitive {
+        let paths: Vec<&str> = admitted_paths().collect();
         let collisions = case_collisions(&paths);
         if !collisions.is_empty() {
             let shown: Vec<String> = collisions
@@ -759,8 +687,6 @@ pub fn plan_reconcile(
         }
     }
 
-    let boundary = BoundaryPolicy::new(policy);
-
     let mut effects: Vec<Effect> = Vec::new();
     let mut conflicts: Vec<Conflict> = Vec::new();
     let mut summary = PlanSummary::default();
@@ -769,9 +695,17 @@ pub fn plan_reconcile(
     // whole observation (quadratic on large trees).
     let observed = dest.index();
     let folded = DestinationMatcher::new(policy, source, dest);
+    let mut claimed = std::collections::HashSet::new();
+    let apfs_ignore = policy.apfs_names.map(|apfs| {
+        checkpoint_capture::IgnoreSet::explicit(None, source.ignore_patterns().to_vec())
+            .for_apfs(apfs)
+    });
 
     // --- pass 1: every manifest entry, in manifest order
     for entry in source.entries() {
+        if policy.apfs_names.is_some() && !is_written(&entry) {
+            continue;
+        }
         let path = entry.path().to_string();
 
         // Protected-at-plan-time beats every other classification.
@@ -780,10 +714,22 @@ pub fn plan_reconcile(
             continue;
         }
 
-        let on_disk = observed
-            .get(entry.path())
-            .copied()
-            .or_else(|| folded.counterpart(entry.path()));
+        let on_disk = if policy.apfs_names.is_some() {
+            let matched = folded.counterpart_checked(entry.path())?;
+            if let Some(entry) = matched {
+                if let Some(boundary) = boundary.check(entry.path()) {
+                    conflicts.push(Conflict::InertByBoundary { path, boundary });
+                    continue;
+                }
+                claimed.insert(entry.path());
+            }
+            matched
+        } else {
+            observed
+                .get(entry.path())
+                .copied()
+                .or_else(|| folded.counterpart(entry.path()))
+        };
         match (entry, on_disk) {
             (
                 ManifestEntry::File {
@@ -898,13 +844,16 @@ pub fn plan_reconcile(
             }
             continue;
         }
-        if source.contains(rel) || folded.is_counterpart_of_a_manifest_entry(rel) {
+        if source.contains(rel)
+            || claimed.contains(rel)
+            || folded.is_counterpart_of_a_manifest_entry(rel)
+        {
             continue;
         }
         if let Some(selectors) = scope {
             // Scoped restore: deletes disarmed; in-selection strays are
             // named left_alone, out-of-selection strays are not named at all
-            if in_selection(selectors, rel) {
+            if in_selection_for(selectors, rel, policy.apfs_names) {
                 summary.left_alone += 1;
                 conflicts.push(Conflict::LeftAlone {
                     path: rel.to_string(),
@@ -919,7 +868,10 @@ pub fn plan_reconcile(
         };
         // The ignore set captured WITH THE MANIFEST — never the machine's
         // current configuration.
-        if is_ignored(rel, source.ignore_patterns()) {
+        if apfs_ignore.as_ref().map_or_else(
+            || is_ignored(rel, source.ignore_patterns()),
+            |ignore| checkpoint_capture::is_ignored(rel, ignore),
+        ) {
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {
                 path: rel.to_string(),
@@ -941,6 +893,15 @@ pub fn plan_reconcile(
             path: rel.to_string(),
             kind,
         });
+    }
+    if let Some(apfs) = policy.apfs_names {
+        crate::apfs::validate_paths(
+            apfs,
+            effects.iter().filter_map(|effect| match effect {
+                Effect::Delete { path, .. } => Some(path.as_str()),
+                _ => None,
+            }),
+        )?;
     }
 
     // Specials are named, never planned: no manifest can claim them and no

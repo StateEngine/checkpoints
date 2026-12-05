@@ -14,8 +14,10 @@ use std::path::Path;
 
 const MUTATION_PRIMITIVES: &[&str] = &[
     "ensure_dir_all",
+    "ensure_dir_all_with",
     "durable_write",
     "durable_write_with_mode",
+    "durable_write_replacing_with_staging_check",
     "create_symlink",
     "remove_entry",
     "remove_empty_dir",

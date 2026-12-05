@@ -36,7 +36,11 @@ pub(crate) fn phase_rescue<S: RescueSink>(
             JsonObject::new(),
         )
     })?;
-    let r = rescue.capture(&site.root_real)?;
+    let r = match site.apfs {
+        Some(bindings) => rescue
+            .capture_with_required_paths(&site.root_real, &bindings.required_rescue_paths())?,
+        None => rescue.capture(&site.root_real)?,
+    };
     let (rescue_ref, rescue_head, rescue_id) = (r.ref_, r.head, r.id);
     if rescue_ref.is_empty() {
         return Err(refuse(

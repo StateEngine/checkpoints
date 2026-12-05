@@ -61,7 +61,9 @@ mod write_tests {
         // directly because this test lives INSIDE the crate. The link swap
         // is a TYPED refusal; typed-law assertion: CODE EQUALITY, not
         // substring.
-        match crate::write::resolve_for_write(&auth, "inner/deep/file.txt", None, &[]) {
+        match crate::write::resolve_for_write(&auth, "inner/deep/file.txt", None, &[], &|parent| {
+            auth.rooted().ensure_dir_all(parent)
+        }) {
             Ok(crate::write::WriteResolution::Refused { error }) => {
                 assert_eq!(error.code, "fs/type-mismatch")
             }
@@ -79,11 +81,15 @@ mod write_tests {
     fn ordinary_create_inside_root_is_ok_and_creates_parents() {
         let t = TempRoot::new("create-ok");
         let auth = authority(&t.0);
-        let resolved = match crate::write::resolve_for_write(&auth, "a/b/c.txt", None, &[]).unwrap()
-        {
-            WriteResolution::Ok { resolved, .. } => resolved,
-            other => panic!("expected ok, got {other:?}"),
-        };
+        let resolved =
+            match crate::write::resolve_for_write(&auth, "a/b/c.txt", None, &[], &|parent| {
+                auth.rooted().ensure_dir_all(parent)
+            })
+            .unwrap()
+            {
+                WriteResolution::Ok { resolved, .. } => resolved,
+                other => panic!("expected ok, got {other:?}"),
+            };
         // The authority resolves through the real path (on Windows the
         // verbatim \?\ form); compare against it, not the spelled path.
         assert_eq!(
@@ -101,7 +107,9 @@ mod write_tests {
         let auth = authority(&t.0);
         std::fs::create_dir_all(t.0.join(".git/hooks")).unwrap();
         assert!(matches!(
-            crate::write::resolve_for_write(&auth, ".git/hooks/pre-commit", None, &[]).unwrap(),
+            crate::write::resolve_for_write(&auth, ".git/hooks/pre-commit", None, &[], &|parent| {
+                auth.rooted().ensure_dir_all(parent)
+            }).unwrap(),
             WriteResolution::Protected { boundary, .. } if boundary == ".git"
         ));
         // Escaped via an existing sibling link at a parent name.
